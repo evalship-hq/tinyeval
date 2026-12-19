@@ -3,7 +3,7 @@
 # Runs on bash 3.2 (macOS) and up with the tools every bash install has. judge also needs curl.
 
 _te_version=0.12.2
-_te_usage="Usage: tinyeval [-n runs] [-j jobs] [-t seconds] [-k text] [-o file] [-x file] [-e] [eval files...]
+_te_usage="Usage: tinyeval [-n runs] [-j jobs] [-t seconds] [-k text] [-o file] [-x file] [-e] [-c file] [eval files...]
        tinyeval update
        tinyeval share [file]
 
@@ -19,6 +19,8 @@ results to eval-results.json. Exits 1 when an eval fails or couldn't run
   -x file     also write them as JUnit XML, which most CI systems show
   -e          grade an empty reply instead of making the AI call, and list the
               evals that still pass; it writes no results
+  -c file     grade the AI calls recorded in file, one JSON object a line, with
+              the eval files' each_call lines instead; it writes no results
   -v          print the version
   update      replace this file with the latest release
   share       put the results (default: eval-results.json) behind a private
@@ -47,6 +49,8 @@ by the lines that grade its reply:
   check NAME                      the lines after it grade the same reply as another
                                   eval, named \"TEST CASE / NAME\"
   every_run                       with -n, this eval passes only when every run passes
+  each_call NAME                  the lines after it grade every AI call named NAME
+                                  in the file -c reads, such as production's calls
   judge CRITERION                 a model says the reply meets CRITERION; it needs
                                   OPENROUTER_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY
 
@@ -105,9 +109,9 @@ if [ "${1-}" = share ]; then
   exit 0
 fi
 
-_te_runs=1 _te_jobs=4 _te_timeout=300 _te_only='' _te_junit='' _te_empty=''
+_te_runs=1 _te_jobs=4 _te_timeout=300 _te_only='' _te_junit='' _te_empty='' _te_from=''
 _te_results=eval-results.json
-while getopts n:j:t:k:o:x:evh _te_opt; do
+while getopts n:j:t:k:o:x:c:evh _te_opt; do
   case $_te_opt in
     n) _te_runs=$OPTARG ;;
     j) _te_jobs=$OPTARG ;;
@@ -116,6 +120,7 @@ while getopts n:j:t:k:o:x:evh _te_opt; do
     o) _te_results=$OPTARG ;;
     x) _te_junit=$OPTARG ;;
     e) _te_empty=1 ;;
+    c) _te_from=$OPTARG ;;
     v) echo "tinyeval $_te_version"; exit 0 ;;
     h) echo "$_te_usage"; exit 0 ;;
     *) echo "$_te_usage" >&2; exit 2 ;;
@@ -126,6 +131,8 @@ for _te_opt in "-n $_te_runs" "-j $_te_jobs" "-t $_te_timeout"; do
   case ${_te_opt#-? } in '' | *[!0-9]* | 0) echo "tinyeval: ${_te_opt%% *} takes a whole number, 1 or more" >&2; exit 2 ;; esac
 done
 [ $# -gt 0 ] || set -- evals/*.sh
+[ -z "$_te_from" ] || [ -f "$_te_from" ] || { echo "tinyeval: no file at $_te_from to read AI calls from" >&2; exit 2; }
+[ -z "$_te_from" ] || [ -z "$_te_empty" ] || { echo "tinyeval: -c and -e don't go together" >&2; exit 2; }
 for _te_f in "$@"; do
   [ -f "$_te_f" ] || { echo "tinyeval: no eval file at $_te_f. Create one: https://github.com/evalship-hq/tinyeval#quickstart" >&2; exit 2; }
 done
@@ -172,6 +179,44 @@ trap _te_stop INT TERM
 if [ -t 1 ]; then _te_g=$'\033[32m' _te_r=$'\033[31m' _te_y=$'\033[33m' _te_d=$'\033[2m' _te_0=$'\033[0m'; fi
 _te_tab=$'\t'
 
+# -c: each recorded call's input, reply and error, decoded from JSON, go to files of their own, and "LINE<tab>CALL" to
+# an index each_call reads. A line without a "call" string is left out.
+# shortcut: a regex per key, not a parser: it takes the first "input": "..." on the line, nested ones too, and only
+# string values. Every JSON encoder's one-line output fits; use jq if a format ever needs more.
+if [ -n "$_te_from" ]; then
+  mkdir "$_te_tmp/rec" && LC_ALL=C awk -v dir="$_te_tmp/rec" '
+    function str(k,   v) {
+      if (!match($0, "\"" k "\"[ \t]*:[ \t]*\"([^\"\\\\]|\\\\.)*\"")) return ""
+      v = substr($0, RSTART, RLENGTH); sub(/^"[^"]*"[ \t]*:[ \t]*"/, "", v); return unescape(substr(v, 1, length(v) - 1))
+    }
+    function hex(s,   i, n) { n = 0; for (i = 1; i <= 4; i++) n = n * 16 + index("0123456789abcdef", tolower(substr(s, i, 1))) - 1; return n }
+    function utf8(n) {
+      if (n < 128) return sprintf("%c", n)
+      if (n < 2048) return sprintf("%c%c", 192 + int(n / 64), 128 + n % 64)
+      if (n < 65536) return sprintf("%c%c%c", 224 + int(n / 4096), 128 + int(n / 64) % 64, 128 + n % 64)
+      return sprintf("%c%c%c%c", 240 + int(n / 262144), 128 + int(n / 4096) % 64, 128 + int(n / 64) % 64, 128 + n % 64)
+    }
+    function unescape(s,   out, i, c, n) {
+      out = ""
+      while ((i = index(s, "\\")) > 0) {
+        out = out substr(s, 1, i - 1); c = substr(s, i + 1, 1); s = substr(s, i + 2)
+        if (c == "n") out = out "\n"; else if (c == "t") out = out "\t"; else if (c == "r") out = out "\r"
+        else if (c == "b") out = out "\b"; else if (c == "f") out = out "\f"
+        else if (c == "u") {
+          n = hex(s); s = substr(s, 5)
+          # A surrogate pair, as encoders that escape everything above ASCII write emoji.
+          if (n >= 55296 && n < 56320 && substr(s, 1, 2) == "\\u") { n = 65536 + (n - 55296) * 1024 + hex(substr(s, 3)) - 56320; s = substr(s, 7) }
+          out = out utf8(n)
+        } else out = out c # \" \\ \/
+      }
+      return out s
+    }
+    function put(ext, v,   f) { f = dir "/" NR "." ext; printf "%s", v >f; close(f) }
+    { sub(/\r$/, "") }
+    (c = str("call")) != "" { put("in", str("input")); put("out", str("output")); put("err", str("error")); print NR "\t" c }
+  ' "$_te_from" >"$_te_tmp/rec/index" || exit 2
+fi
+
 # --- what an eval file uses ---------------------------------------------------
 
 # test_case NAME [INPUT]: starts a test case. Without INPUT it reads one from stdin (a heredoc).
@@ -179,7 +224,7 @@ test_case() {
   local next_input
   if [ $# -ge 2 ]; then next_input=$2; else next_input=$(cat); fi
   _te_run_case
-  _te_name=$1 _te_file=${BASH_SOURCE[1]} _te_asserts=() _te_targets=() _te_input=$next_input
+  _te_name=$1 _te_call='' _te_file=${BASH_SOURCE[1]} _te_asserts=() _te_targets=() _te_input=$next_input
   # Test cases with one name would merge into one eval, so a later one gets a number and fails.
   local n=1
   while [[ $_te_names == *$'\n'"$_te_name"$'\n'* ]]; do n=$((n + 1)); _te_name="$1 #$n"; done
@@ -212,6 +257,13 @@ every_run() {
   _te_asserts+=("#every_run")
 }
 judge() { _te_add _te_judge "$@"; }               # a model says the reply meets CRITERION
+
+# each_call NAME: the grading lines after it grade every AI call named NAME in the file -c reads, one JSON object a
+# line, such as the calls production recorded. Each call is an eval of its own. Without -c they grade nothing.
+each_call() {
+  _te_run_case
+  _te_name=$1 _te_call=$1 _te_file=${BASH_SOURCE[1]} _te_asserts=() _te_targets=() _te_input=''
+}
 
 # worker COMMAND...: the AI call stays running instead of starting for each input, as an app that boots slowly
 # needs. One runs per -j. It reads an input up to a NUL byte on stdin, then prints the reply and a NUL byte.
@@ -415,18 +467,39 @@ _te_ask_judge() {
 # Starts the test case test_case set up, in the background. Up to -j run at once; they print in file order.
 _te_run_case() {
   [ -n "$_te_name" ] || return 0
+  if [ -n "$_te_from" ]; then
+    [ -z "$_te_call" ] || _te_each_call
+  elif [ -z "$_te_call" ]; then
+    _te_start
+  fi
+  _te_name=
+}
+
+# Starts one test case per AI call named $_te_call that -c's file recorded, with its input and reply.
+_te_each_call() {
+  local n name
+  while IFS=$'\t' read -r -u 9 n name; do
+    [ "$name" = "$_te_call" ] || continue
+    _te_name="$name, line $n"
+    IFS= read -r -d '' _te_input <"$_te_tmp/rec/$n.in"
+    IFS= read -r -d '' _te_output <"$_te_tmp/rec/$n.out"
+    IFS= read -r -d '' _te_rec_error <"$_te_tmp/rec/$n.err"
+    _te_start
+  done 9<"$_te_tmp/rec/index"
+}
+
+_te_start() {
   if [ -z "$_te_only" ] || _te_has "$_te_name" "$_te_only"; then
     _te_n=$((_te_n + 1))
     local dir="$_te_tmp/$_te_i.$_te_n"
     # The slot the test case -j back had, as the oldest one is collected first: its worker is free.
     _te_slot=$(((_te_n - 1) % _te_jobs))
-    [ ${#_te_worker[@]} -eq 0 ] || [ -n "$_te_empty" ] || _te_worker_up "$_te_slot"
+    [ ${#_te_worker[@]} -eq 0 ] || [ -n "$_te_empty$_te_from" ] || _te_worker_up "$_te_slot"
     { mkdir "$dir" && _te_case "$dir" >"$dir/printed"; } &
     _te_pids+=("$!")
     _te_dirs+=("$dir")
     while [ ${#_te_pids[@]} -ge "$_te_jobs" ]; do _te_collect; done
   fi
-  _te_name=
 }
 
 # cat without starting a process, as tinyeval's main loop needs two per test case.
@@ -436,7 +509,8 @@ _te_cat() { local l; while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l";
 _te_collect() {
   wait "${_te_pids[0]}"
   # -e prints its own list at the end: there a failing eval is the good news.
-  if [ -z "$_te_empty" ]; then
+  # -c shows only the calls that didn't pass: production records far more than an eval file has test cases.
+  if [ -z "$_te_empty" ] && { [ -z "$_te_from" ] || grep -q '"passed":false' "${_te_dirs[0]}/results.jsonl"; }; then
     [ -n "$_te_header" ] || { echo "$_te_suite"; _te_header=1; }
     _te_cat "${_te_dirs[0]}/printed"
   fi
@@ -563,6 +637,9 @@ _te_case() {
       : >"$calls_file"
       if [ -n "$_te_empty" ]; then
         : # -e: no AI call, the grading lines get an empty reply
+      elif [ -n "$_te_from" ]; then
+        output=$_te_output # -c: the reply the app recorded
+        [ -z "$_te_rec_error" ] || _te_error "the call failed: $_te_rec_error"
       elif [ ${#_te_worker[@]} -gt 0 ]; then
         _te_worker_ask
       elif ! type ask >/dev/null 2>&1; then
@@ -762,7 +839,9 @@ done
 _te_statuses <"$_te_tmp/results.jsonl" | _te_majority >"$_te_tmp/now"
 _te_total=$(wc -l <"$_te_tmp/now" | tr -d ' ')
 if [ "$_te_total" -eq 0 ]; then
-  if [ -n "$_te_only" ]; then echo "tinyeval: no test case name contains \"$_te_only\"" >&2; else echo "tinyeval: no test cases in $*" >&2; fi
+  if [ -n "$_te_only" ]; then echo "tinyeval: no test case name contains \"$_te_only\"" >&2
+  elif [ -n "$_te_from" ]; then echo "tinyeval: no each_call line in $* names a call in $_te_from" >&2
+  else echo "tinyeval: no test cases in $*" >&2; fi
   exit 2
 fi
 
@@ -786,7 +865,8 @@ if [ -n "$_te_empty" ]; then
   exit 0
 fi
 
-if [ -f "$_te_results" ]; then
+# -c graded calls, not test cases, so the results file and Since the last run stay as they were.
+if [ -f "$_te_results" ] && [ -z "$_te_from" ]; then
   _te_statuses <"$_te_results" | _te_majority >"$_te_tmp/was"
   awk -F '\t' -v g="$_te_g" -v r="$_te_r" -v z="$_te_0" '
     function show(s) { s = substr(s, 2, length(s) - 2); gsub(/\\"/, "\"", s); return s }
@@ -796,7 +876,7 @@ if [ -f "$_te_results" ]; then
       print "  " ($3 == "pass" ? g "✓" z : r "✗" z) " " show($1) " › " show($2) ($3 == "pass" ? " passes now" : " fails now")
     }' "$_te_tmp/was" "$_te_tmp/now"
 fi
-{ echo '{"evals": ['; sed '$!s/$/,/' "$_te_tmp/results.jsonl"; echo ']}'; } >"$_te_results"
+[ -n "$_te_from" ] || { echo '{"evals": ['; sed '$!s/$/,/' "$_te_tmp/results.jsonl"; echo ']}'; } >"$_te_results"
 
 _te_failed=$(grep -c "${_te_tab}fail\$" "$_te_tmp/now")
 _te_broke=$(grep -c "${_te_tab}error\$" "$_te_tmp/now")
@@ -805,7 +885,7 @@ if [ "$_te_failed" -gt 0 ]; then
   [ "$_te_broke" -eq 0 ] || _te_said="$_te_said, $_te_broke couldn't run"
 elif [ "$_te_broke" -gt 0 ]; then _te_said="$_te_broke of $_te_total evals couldn't run" _te_color=$_te_y
 else _te_said="All $_te_total evals passed" _te_color=$_te_g; fi
-printf '\n%s%s%s %s(%s)%s\n' "$_te_color" "$_te_said" "$_te_0" "$_te_d" "$_te_results" "$_te_0"
+printf '\n%s%s%s %s(%s)%s\n' "$_te_color" "$_te_said" "$_te_0" "$_te_d" "${_te_from:-$_te_results}" "$_te_0"
 
 if [ -n "$_te_junit" ]; then
   { echo '<?xml version="1.0" encoding="UTF-8"?>'
