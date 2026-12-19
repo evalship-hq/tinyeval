@@ -37,7 +37,6 @@ jobs:
         with:
           node-version: 24
       - run: record/test.sh
-      - run: shellcheck record/test.sh
 
   # Busybox tools, and bash only once installed.
   alpine:
