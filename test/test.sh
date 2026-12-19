@@ -106,6 +106,20 @@ ok "-e: a worker doesn't start" '[ $code -eq 0 ] && [ "$out" = "No eval passes o
 out=$(TINYEVAL_JUDGE="exit 1" ./tinyeval -e test/fixtures/judge.sh 2>&1); code=$?
 ok "-e: a judge that couldn't run is no pass" '[ $code -eq 1 ] && [[ $out == *"1 of 1 evals couldn'"'"'t run, so -e says nothing about them"* ]]'
 
+rm -f "$tmp/asked"
+out=$(ASKED="$tmp/asked" ./tinyeval -o "$tmp/c.json" -c test/fixtures/calls.jsonl test/fixtures/each_call.sh 2>&1); code=$?
+ok "-c: grades each recorded call its each_call names, and only those" '[ $code -eq 1 ] && [[ $out == *"1 of 5 evals failed, 1 couldn'"'"'t run (test/fixtures/calls.jsonl)"* ]]'
+ok "-c: shows a failing call with its line and reasons" '[[ $out == *"✗ support-chat, line 3"*"expected not to contain \"refund approved\""*"judge: It approves the refund."*"reply: Refund approved!"* ]]'
+ok "-c: a call that recorded an error couldn't run" '[[ $out == *"! support-chat, line 4 couldn'"'"'t run"*"the call failed: 429 rate limited"* ]]'
+ok "-c: hides passing calls, decodes \\u escapes and surrogate pairs" '[[ $out != *"line 1"* ]] && [[ $out != *"unicode"* ]]'
+ok "-c: no AI call, no results file" '[ ! -e "$tmp/asked" ] && [ ! -e "$tmp/c.json" ]'
+out=$(./tinyeval -o "$tmp/c2.json" test/fixtures/each_call.sh 2>&1); code=$?
+ok "-c: without it, each_call grades nothing" '[ $code -eq 0 ] && [[ $out == *"All 1 evals passed"* ]]'
+out=$(./tinyeval -c test/fixtures/calls.jsonl test/fixtures/basics.sh 2>&1); code=$?
+ok "-c: says when no each_call names a recorded call" '[ $code -eq 2 ] && [[ $out == *"no each_call line in test/fixtures/basics.sh names a call"* ]]'
+out=$(./tinyeval -k classify -c test/fixtures/calls.jsonl test/fixtures/each_call.sh 2>&1); code=$?
+ok "-c: -k picks calls by name" '[ $code -eq 0 ] && [[ $out == *"All 1 evals passed"* ]]'
+
 out=$(./tinyeval -o "$tmp/typo.json" test/fixtures/typo.sh 2>/dev/null); code=$?
 ok "a misspelled line fails its test case" '[ $code -eq 1 ] && [[ $out == *"not a tinyeval line: contians"* ]]'
 ok "a test case with no grading lines fails" '[[ $out == *"nothing grades this test case"* ]] && [[ $out == *"3 of 4 evals failed"* ]]'

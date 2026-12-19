@@ -1,0 +1,7 @@
+{"call":"support-chat","input":"Can I return shoes after 40 days?","output":"Sorry, returns close after 30 days.\nAnything else?","model":"m"}
+{"call":"classify","input":"x","output":"refund"}
+{"call":"support-chat","input":"Where is my order?","output":"Refund approved!"}
+{"call":"support-chat","input":"Hi","output":"","error":"429 rate limited"}
+
+{"kind":"tool","call":"unicode","input":"Caf\u00e9 \ud83d\ude00","output":"caf\u00e9 \ud83d\ude00 \"q\" a\\b\nnext"}
+not json

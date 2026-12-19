@@ -1,6 +1,6 @@
 # tinyeval
 
-Evals framework for AI features that works with any language. One bash file, as few dependencies as possible.
+Evals framework for AI features that works with any language, in your tests and in production. One bash file, as few dependencies as possible.
 
 ```
 $ tinyeval
@@ -232,6 +232,7 @@ When the API answers with a rate limit or a server error, the judge waits and tr
 | `-o file` | writes the results there instead of `eval-results.json` |
 | `-x file` | also writes them as JUnit XML, which GitLab, Jenkins and CircleCI show with their tests |
 | `-e` | lists the [evals an empty reply passes](#evals-an-empty-reply-passes), without making an AI call |
+| `-c file` | grades the AI calls recorded in file with the `each_call` lines, instead of running test cases ([In production](#in-production)) |
 
 The same input can get a different reply each time, so `-n 3` is worth its cost.
 
@@ -288,6 +289,31 @@ tinyeval keeps the calls with each eval in the results file, lists them under a 
 
 An app that already sends OpenTelemetry traces can skip the file. When `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set, tinyeval adds `evalship.eval=<id>` to `OTEL_RESOURCE_ATTRIBUTES` for each run of `ask`, and writes the same id as the eval's `otel`. Point the exporter at [evalship](https://evalship.com/docs/formats#calls), and its report shows each eval's spans as its calls. Not yet with `worker`, which reads the variable once.
 
+## In production
+
+Your eval files can grade production's calls too. Record each AI call as it happens:
+
+```python
+from tinyeval_record import record   # record/tinyeval_record.py, copied into your app
+
+reply = client.messages.create(model=MODEL, system=PROMPT, messages=messages)
+record("support-chat", input=question, output=reply.content[0].text, model=reply.model)
+```
+
+[record/](record/) has the recorder for Python, Ruby and TypeScript: one file to copy, nothing to install. In an eval run it adds the call to `TINYEVAL_CALLS`, so a failing eval lists its [AI calls](#ai-calls). In production it posts each call in the background to `TINYEVAL_CALLS_URL`, with `TINYEVAL_CALLS_KEY` as a bearer token, or adds it to a file when `TINYEVAL_CALLS` is set there too. With neither set, it does nothing. An eval run never posts, so test traffic stays out of production's numbers.
+
+Rules that hold for every reply go under `each_call`:
+
+```bash
+each_call support-chat
+  not_contains "refund approved"
+  judge "Promises nothing the order data doesn't show"
+```
+
+`tinyeval -c calls.jsonl` grades every recorded call an `each_call` names, each as an eval of its own, and lists the ones that failed. It writes no results file. Without `-c`, `each_call` lines grade nothing. Run it on a schedule, and a bad reply shows up before a user reports it.
+
+[formats.md](formats.md) lists every field, and the OpenTelemetry attribute each one matches.
+
 ## Since the last run
 
 tinyeval writes `eval-results.json` and compares each run with the one before it:
@@ -334,7 +360,7 @@ Without a committed `./tinyeval`, [tinyeval-action](https://github.com/evalship-
 ]}
 ```
 
-A run that couldn't run also has `"metadata":{"couldnt_run":"why"}`, an [`every_run`](#writing-evals) eval's has `"metadata":{"every_run":true}`, one whose reply said its cost has `"cost_usd"`, and one whose app recorded its [AI calls](#ai-calls) has `"calls"`.
+[formats.md](formats.md#eval-results) lists every field. A run that couldn't run also has `"metadata":{"couldnt_run":"why"}`, an [`every_run`](#writing-evals) eval's has `"metadata":{"every_run":true}`, one whose reply said its cost has `"cost_usd"`, and one whose app recorded its [AI calls](#ai-calls) has `"calls"`.
 
 ## Share results
 
